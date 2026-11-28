@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# brain – token-budgeted access to a Markdown vault (Obsidian or plain folders).
+# No cloud service, no embeddings, no install step. Needs bash + ripgrep.
+set -euo pipefail
+
+VAULT="${BRAIN_VAULT:-$HOME/vault}"
+SYS="$VAULT/${BRAIN_SYSTEM_DIR:-system}"          # state.md, decisions.md
+TODO_FILE="$VAULT/${BRAIN_TODO_FILE:-inbox/todos.md}"
+DAILY_DIR="$VAULT/${BRAIN_DAILY_DIR:-daily}"
+# Folders and files an agent must never see. Matched as path substrings.
+DENY="${BRAIN_DENY:-/.obsidian/ /archive/ /attachments/ /.env /.git/ .key .pem}"
+
+usage() {
+  cat <<'EOF'
+brain – token-budgeted access to a Markdown vault
+
+  brain read "path" [start] [lines]   read one note (path guard active)
+  brain find "term"      full-text search with file + line (budget: 80 lines)
+  brain files "term"     only the file names that match
+  brain size [dir]       words per note (shows what is expensive to load)
+  brain state            current state (system/state.md) + open to-dos
+  brain log "text"       append a dated decision to system/decisions.md
+  brain todo "text"      add an open to-do under "## Open" in inbox/todos.md
+  brain today            today's daily note (or nothing)
+  brain save ["text"]    commit the vault (refuses if secrets are staged)
+
+Env: BRAIN_VAULT, BRAIN_LINES (search budget, default 80), BRAIN_DENY,
+     BRAIN_SYSTEM_DIR, BRAIN_TODO_FILE, BRAIN_DAILY_DIR
+EOF
+}
+
+need_ripgrep() { command -v rg >/dev/null || { echo "ripgrep missing: brew install ripgrep" >&2; exit 1; }; }
+
+# Path guard: everything that must never reach a model's context is rejected
+# here. The MCP server calls this script, so there is exactly one rule source.
+guard_path() {
+  local p="$1" dir base pattern
+  case "$p" in
+    /*) ;;
+    *)  p="$VAULT/$p" ;;
+  esac
+  dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || { echo "invalid path: $1" >&2; return 2; }
+  base=$(basename "$p")
+  p="$dir/$base"
+  local root
+  root=$(cd "$VAULT" && pwd -P)
+  case "$p" in
+    "$root"/*) ;;
+    *) echo "denied: outside the vault" >&2; return 2 ;;
+  esac
+  for pattern in $DENY; do
+    case "$p" in
+      *"$pattern"*) echo "denied: on the never-load list (${p#$root/})" >&2; return 2 ;;
+    esac
+  done
+  printf '%s' "$p"
+}
+
+# ripgrep globs derived from the deny list, so search obeys the same rules.
+deny_globs() {
+  local pattern
+  for pattern in $DENY; do
+    pattern="${pattern#/}"; pattern="${pattern%/}"
+    case "$pattern" in
+      .*) printf -- "--glob\n!*%s*\n" "$pattern" ;;
+      *)  printf -- "--glob\n!%s/**\n" "$pattern" ;;
+    esac
+  done
+}
+
+SECRET_RE='sk-ant-api|sk-or-v1-[A-Za-z0-9_-]{40}|gsk_[A-Za-z0-9_-]{40}|hf_[A-Za-z0-9]{25}|ghp_[A-Za-z0-9]{30}|BEGIN [A-Z ]*PRIVATE KEY'
+
+cmd="${1:-help}"; shift || true
+
+case "$cmd" in
+  read)
+    f=$(guard_path "${1:?path missing}") || exit 2
+    [ -f "$f" ] || { echo "(file not found: ${1})" >&2; exit 1; }
+    start="${2:-1}"
+    count="${3:-200}"
+    echo "── ${1} (lines ${start} to $((start+count-1))) ──"
+    sed -n "${start},$((start+count-1))p" "$f"
+    ;;
+
+  find)
+    need_ripgrep
+    q="${1:?term missing}"
+    globs=(); while IFS= read -r g; do globs+=("$g"); done < <(deny_globs)
+    out=$(cd "$VAULT" && rg -n -i -C 2 --no-heading --max-columns 160 -g '*.md' "${globs[@]}" \
+       -e "$q" . | head -n "${BRAIN_LINES:-80}" || true)
+    [ -n "$out" ] && printf '%s\n' "$out" || echo "(no matches for «${q}»)"
+    ;;
+
+  files)
+    need_ripgrep
+    q="${1:?term missing}"
+    globs=(); while IFS= read -r g; do globs+=("$g"); done < <(deny_globs)
+    out=$(cd "$VAULT" && rg -l -i --max-count 1 -g '*.md' "${globs[@]}" -e "$q" . || true)
+    [ -n "$out" ] && printf '%s\n' "$out" || echo "(no matches for «${q}»)"
+    ;;
+
+  size)
+    dir="${1:-$VAULT}"
+    find "$dir" -name '*.md' -not -path '*/.obsidian/*' -not -path '*/archive/*' -print0 \
+      | xargs -0 wc -w 2>/dev/null | sort -n | tail -n "${BRAIN_LINES:-25}"
+    ;;
+
+  state)
+    echo "══════ STATE ══════"
+    cat "$SYS/state.md" 2>/dev/null || echo "(no state.md yet)"
+    echo
+    echo "══════ OPEN TO-DOS ══════"
+    todos=$(grep -h '^- \[ \]' "$TODO_FILE" 2>/dev/null || true)
+    if [ -z "$todos" ]; then
+      echo "(none)"
+    else
+      echo "$todos" | sed 's/^- \[ \] /  · /' | head -n "${BRAIN_TODOS:-12}"
+    fi
+    ;;
+
+  log)
+    msg="${1:?text missing}"
+    mkdir -p "$SYS"
+    printf -- '- %s · %s\n' "$(date +%Y-%m-%d\ %H:%M)" "$msg" >> "$SYS/decisions.md"
+    echo "appended to ${SYS#$VAULT/}/decisions.md"
+    ;;
+
+  todo)
+    msg="${1:?text missing}"
+    [ -f "$TODO_FILE" ] || printf '# To-dos\n\n## Open\n' > "$TODO_FILE"
+    tmp=$(mktemp)
+    awk -v t="- [ ] $msg" '
+      { print }
+      /^## Open$/ && !done { print t; done=1 }
+      END { if (!done) print t }
+    ' "$TODO_FILE" > "$tmp" && mv "$tmp" "$TODO_FILE"
+    echo "to-do added: $msg"
+    ;;
+
+  today)
+    f="$DAILY_DIR/$(date +%Y-%m-%d).md"
+    [ -f "$f" ] && cat "$f" || echo "(no daily note for today yet)"
+    ;;
+
+  save)
+    git -C "$VAULT" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repo: $VAULT" >&2; exit 1; }
+    if [ -z "$(git -C "$VAULT" status --porcelain)" ]; then
+      echo "vault unchanged – nothing to commit."; exit 0
+    fi
+    git -C "$VAULT" add -A
+    if git -C "$VAULT" diff --cached | grep -qE "$SECRET_RE"; then
+      git -C "$VAULT" reset -q
+      echo "NOT committed: something that looks like a secret is staged." >&2
+      exit 3
+    fi
+    git -C "$VAULT" commit -q -m "brain save $(date +%Y-%m-%d\ %H:%M)${1:+ · $1}"
+    echo "committed: $(git -C "$VAULT" log -1 --format='%h')"
+    ;;
+
+  help|-h|--help|*) usage ;;
+esac

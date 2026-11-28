@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.DS_Store
+# The example .env is a fixture for the path-guard test and is committed on purpose.

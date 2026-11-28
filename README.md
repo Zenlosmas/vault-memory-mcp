@@ -1,0 +1,62 @@
+# vault-memory-mcp
+
+Shared long-term memory for AI agents, stored in a plain Markdown vault.
+
+I run several agents at once: Claude Code builds, an orchestrator agent plans and delegates, and desktop clients answer questions. Each of them used to start from zero. This MCP server gives all of them the same memory: what the current state is, what was decided and why, and what is still open. The memory lives in a folder of Markdown notes that I can also read and edit in Obsidian.
+
+```
+Claude Code ─┐
+Claude Desktop ─┤   MCP (stdio)            ┌─ system/state.md      current state
+Cursor / VS Code ─┼──► memory-mcp ──► brain ──┼─ system/decisions.md  append-only log
+Scripts (HTTP) ─┘   one rule source        ├─ inbox/todos.md       open work
+                                           └─ projects/*.md        knowledge
+```
+
+## Why it is built this way
+
+- **No dependencies.** Python standard library plus bash and ripgrep. No vector DB, no embeddings, no API key. The server idles at about 18 MB RSS (measured on macOS), so several clients can run side by side on an 8 GB laptop.
+- **Token budgets instead of "load everything".** Search returns at most N lines with file and line number, and reads are capped at 400 lines. Agents search first and then read only what they need.
+- **One rule source.** The path guard that decides what an agent may see lives only in `brain`. The MCP server calls `brain`, so the CLI and MCP can never drift apart. It rejects path traversal, the archive, attachments, `.env` files and keys.
+- **Humans stay in control.** Decisions are append-only. `brain save` refuses to commit when something that looks like an API key is staged.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `memory_state` | Current state and open to-dos. Agents call it first. |
+| `memory_search` | Budgeted full-text search with file and line. |
+| `memory_read` | Reads one note (guarded, max 400 lines). |
+| `memory_decision` | Appends a dated decision with its reason. |
+| `memory_todo` | Adds an open to-do. |
+
+## Quick start
+
+```bash
+brew install ripgrep          # or apt install ripgrep
+git clone <this repo> && cd vault-memory-mcp
+BRAIN_VAULT=$PWD/example-vault ./brain state
+```
+
+Add it to Claude Code:
+
+```bash
+claude mcp add memory -e BRAIN_VAULT=/path/to/your/vault -- python3 /path/to/vault-memory-mcp/memory-mcp
+```
+
+Any other MCP client uses the same command. For scripts and workflow tools, run `python3 memory-mcp --http` and `POST /tool/memory_search` with `{"query": "..."}`. It listens on 127.0.0.1 only.
+
+Folder names are configurable with `BRAIN_SYSTEM_DIR`, `BRAIN_TODO_FILE`, `BRAIN_DAILY_DIR` and `BRAIN_DENY`.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+The tests talk to the server over stdio exactly like an MCP client does. They cover the handshake, search, reads, the path guard (traversal, archive, `.env`) and the write tools, all on a throwaway copy of `example-vault/`.
+
+## Background
+
+This is the generic version of the memory layer of my personal "agentic OS", which I have been building and using daily since 2026. My real vault stays private, and this repo ships with a small example vault instead.
+
+MIT License

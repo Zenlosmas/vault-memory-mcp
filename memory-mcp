@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""
+memory-mcp – one plug for every AI client.
+
+An MCP server (stdio, JSON-RPC 2.0) plus an optional HTTP mode on
+127.0.0.1:8765. It gives agents shared long-term memory backed by a plain
+Markdown vault. Claude Code, Claude Desktop, Cursor, VS Code, OpenCode or a
+LangGraph script all get the same entry and see the same memory.
+
+Design:
+  * Standard library only. No FastAPI, no pydantic, no vector DB.
+    Target: well under 60 MB RSS, so several clients can run on an 8 GB laptop.
+  * Access rules (which files an agent may read) do NOT live here. They live
+    in `brain` (guard_path). This server shells out to brain and inherits the
+    same policy: one rule source, no drift between CLI and MCP.
+  * Token budgets everywhere: search returns at most N lines, reads at most
+    400 lines. Agents search first instead of loading the whole vault.
+
+Run (MCP):   python3 memory-mcp
+Run (HTTP):  python3 memory-mcp --http
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+VERSION = "1.1.0"
+SERVER_NAME = "memory"
+
+HOME = os.path.expanduser("~")
+VAULT = os.environ.get("BRAIN_VAULT", os.path.join(HOME, "vault"))
+HTTP_PORT = int(os.environ.get("MEMORY_MCP_PORT", "8765"))
+TIMEOUT = float(os.environ.get("MEMORY_MCP_TIMEOUT", "12"))
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+BRAIN_CANDIDATES = (
+    os.environ.get("BRAIN_BIN", ""),
+    os.path.join(HERE, "brain"),
+    os.path.join(HOME, ".local/bin/brain"),
+    "/opt/homebrew/bin/brain",
+    "/usr/local/bin/brain",
+)
+
+
+def log(msg: str) -> None:
+    """Logs go to stderr – stdout belongs to the protocol."""
+    sys.stderr.write(f"memory-mcp: {msg}\n")
+    sys.stderr.flush()
+
+
+def brain_bin() -> str | None:
+    for path in BRAIN_CANDIDATES:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def brain(*args: str, budget: int | None = None) -> tuple[bool, str]:
+    """Call the brain CLI. Returns (ok, text)."""
+    exe = brain_bin()
+    if not exe:
+        return False, "brain not found – put it next to memory-mcp or set BRAIN_BIN"
+
+    env = dict(os.environ, BRAIN_VAULT=VAULT)
+    if budget is not None:
+        env["BRAIN_LINES"] = str(budget)
+
+    try:
+        proc = subprocess.run(
+            [exe, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TIMEOUT,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"brain {args[0]} did not answer within {TIMEOUT:.0f}s"
+    except OSError as error:
+        return False, f"could not start brain: {error}"
+
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, err or out or f"brain {args[0]} failed (code {proc.returncode})"
+    return True, out or "(no output)"
+
+
+# --------------------------------------------------------------------------
+# Tools
+# --------------------------------------------------------------------------
+
+
+def tool_state(_: dict) -> tuple[bool, str]:
+    return brain("state")
+
+
+def tool_search(args: dict) -> tuple[bool, str]:
+    query = (args.get("query") or "").strip()
+    if not query:
+        return False, "query missing"
+    limit = args.get("limit")
+    budget = 40
+    if isinstance(limit, int) and limit > 0:
+        budget = max(5, min(limit * 3, 120))
+    return brain("find", query, budget=budget)
+
+
+def tool_read(args: dict) -> tuple[bool, str]:
+    path = (args.get("path") or "").strip()
+    if not path:
+        return False, "path missing"
+    try:
+        start = int(args.get("start") or 1)
+        lines = int(args.get("lines") or 200)
+    except (TypeError, ValueError):
+        return False, "start and lines must be integers"
+    lines = max(1, min(lines, 400))  # never more than 400 lines per call
+    return brain("read", path, str(max(1, start)), str(lines))
+
+
+def tool_decision(args: dict) -> tuple[bool, str]:
+    text = (args.get("text") or "").strip()
+    if not text:
+        return False, "text missing"
+    return brain("log", text)
+
+
+def tool_todo(args: dict) -> tuple[bool, str]:
+    text = (args.get("text") or "").strip()
+    if not text:
+        return False, "text missing"
+    return brain("todo", text)
+
+
+EMPTY = {"type": "object", "properties": {}, "additionalProperties": False}
+
+TOOLS: dict[str, dict] = {
+    "memory_state": {
+        "handler": tool_state,
+        "description": "Current state: where projects stand, next step, open to-dos. Call this first.",
+        "schema": EMPTY,
+    },
+    "memory_search": {
+        "handler": tool_search,
+        "description": "Full-text search in the vault with file and line. Budgeted – use instead of loading everything.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search term(s)"},
+                "limit": {"type": "integer", "description": "Max matches, default 13"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    "memory_read": {
+        "handler": tool_read,
+        "description": "Read one note. Refuses archive, attachments, secrets and anything outside the vault.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative to the vault, e.g. projects/app.md"},
+                "start": {"type": "integer", "description": "First line, default 1"},
+                "lines": {"type": "integer", "description": "Number of lines, default 200, max 400"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    "memory_decision": {
+        "handler": tool_decision,
+        "description": "Record a decision with date in system/decisions.md. Append-only, never overwrites.",
+        "schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "Decision + reason, one to three sentences"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+    "memory_todo": {
+        "handler": tool_todo,
+        "description": "Add an open to-do to inbox/todos.md.",
+        "schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "The to-do, short"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def call_tool(name: str, args: dict) -> tuple[bool, str]:
+    tool = TOOLS.get(name)
+    if not tool:
+        return False, f"unknown tool: {name}"
+    try:
+        return tool["handler"](args or {})
+    except Exception as error:  # never take the server down
+        return False, f"{type(error).__name__}: {error}"
+
+
+# --------------------------------------------------------------------------
+# MCP over stdio (JSON-RPC 2.0, one message per line)
+# --------------------------------------------------------------------------
+
+SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def handle_request(message: dict) -> dict | None:
+    method = message.get("method")
+    msg_id = message.get("id")
+    params = message.get("params") or {}
+    is_notification = msg_id is None  # notifications get no response
+
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        version = requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
+        result = {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": VERSION},
+            "instructions": (
+                "Long-term memory in a Markdown vault. Call memory_state before real work, "
+                "then use memory_search for specifics. Record decisions with memory_decision. "
+                "Never try to load the whole vault."
+            ),
+        }
+    elif method in ("notifications/initialized", "initialized"):
+        return None
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {
+            "tools": [
+                {"name": n, "description": s["description"], "inputSchema": s["schema"]}
+                for n, s in TOOLS.items()
+            ]
+        }
+    elif method == "tools/call":
+        ok, text = call_tool(params.get("name") or "", params.get("arguments") or {})
+        result = {"content": [{"type": "text", "text": text}], "isError": not ok}
+    elif method in ("resources/list", "prompts/list"):
+        result = {"resources": []} if method == "resources/list" else {"prompts": []}
+    else:
+        if is_notification:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"method not supported: {method}"},
+        }
+
+    if is_notification:
+        return None
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def serve_stdio() -> int:
+    log(f"stdio ready (v{VERSION}, vault={VAULT})")
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            response = handle_request(message)
+        if response is not None:
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Plain HTTP for scripts and workflow tools (no MCP client needed)
+# --------------------------------------------------------------------------
+
+
+def serve_http() -> int:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in ("/", "/health"):
+                self._send(200, {"service": SERVER_NAME, "version": VERSION, "tools": list(TOOLS)})
+            else:
+                self._send(404, {"error": "unknown path"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, json.JSONDecodeError):
+                self._send(400, {"error": "body is not JSON"})
+                return
+            path = self.path.strip("/")
+            name = path.split("/", 1)[1] if path.startswith("tool/") else payload.get("tool") or ""
+            args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else payload
+            args.pop("tool", None)
+            args.pop("arguments", None)
+            ok, text = call_tool(name, args or {})
+            self._send(200 if ok else 422, {"ok": ok, "tool": name, "result": text})
+
+        def log_message(self, fmt: str, *args) -> None:
+            log(f"http {fmt % args}")
+
+    # Bound to localhost only: the vault is private by default.
+    server = HTTPServer(("127.0.0.1", HTTP_PORT), Handler)
+    log(f"HTTP on http://127.0.0.1:{HTTP_PORT} (v{VERSION})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("stopped")
+    return 0
+
+
+def main() -> int:
+    if not os.path.isdir(VAULT):
+        log(f"vault not found: {VAULT} (set BRAIN_VAULT)")
+        return 1
+    if "--http" in sys.argv[1:]:
+        return serve_http()
+    return serve_stdio()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
