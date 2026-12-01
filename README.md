@@ -33,7 +33,7 @@ Scripts (HTTP) ─┘   one rule source        ├─ inbox/todos.md       open 
 
 ```bash
 brew install ripgrep          # or apt install ripgrep
-git clone <this repo> && cd vault-memory-mcp
+git clone https://github.com/Zenlosmas/vault-memory-mcp && cd vault-memory-mcp
 BRAIN_VAULT=$PWD/example-vault ./brain state
 ```
 
