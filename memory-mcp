@@ -196,7 +196,7 @@ TOOLS: dict[str, dict] = {
 
 
 def call_tool(name: str, args: dict) -> tuple[bool, str]:
-    tool = TOOLS.get(name)
+    tool = TOOLS.get(name) if isinstance(name, str) else None
     if not tool:
         return False, f"unknown tool: {name}"
     try:

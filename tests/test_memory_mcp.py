@@ -159,10 +159,12 @@ class MemoryMcpTest(unittest.TestCase):
                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "memory_search", "arguments": ["x"]}},
                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {"name": "memory_search", "arguments": {"query": 5}}}]
+                "params": {"name": "memory_search", "arguments": {"query": 5}}},
+               {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": ["x"]}}]
         out = self.rpc(*bad, {"jsonrpc": "2.0", "id": 9, "method": "ping"})
         self.assertEqual(out[9]["result"], {})
         self.assertEqual(out[None]["error"]["code"], -32600)
+        self.assertTrue(out[5]["result"]["isError"])
 
     def test_decision_and_todo_are_appended(self):
         self.assertFalse(self.call("memory_decision", text="Ship on Fridays.")[0])
