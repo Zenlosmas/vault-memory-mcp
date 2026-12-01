@@ -34,23 +34,39 @@ need_ripgrep() { command -v rg >/dev/null || { echo "ripgrep missing: brew insta
 # Path guard: everything that must never reach a model's context is rejected
 # here. The MCP server calls this script, so there is exactly one rule source.
 guard_path() {
-  local p="$1" dir base pattern
+  local p="$1" dir base pattern root entry hops=0 target
   case "$p" in
     /*) ;;
     *)  p="$VAULT/$p" ;;
   esac
-  dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || { echo "invalid path: $1" >&2; return 2; }
+  # Follow symlinks to the real file, so a link cannot point past the rules.
+  while [ -L "$p" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 20 ] || { echo "denied: too many symlinks" >&2; return 2; }
+    target=$(readlink "$p")
+    case "$target" in
+      /*) p="$target" ;;
+      *)  p="$(dirname "$p")/$target" ;;
+    esac
+  done
+  # /bin/pwd asks the kernel and returns the name on disk. The shell builtin
+  # would keep the caller's spelling ("ARCHIVE" on a case-insensitive disk).
+  dir=$(cd "$(dirname "$p")" 2>/dev/null && /bin/pwd -P) || { echo "invalid path: $1" >&2; return 2; }
+  root=$(cd "$VAULT" && /bin/pwd -P)
   base=$(basename "$p")
+  # Same for the file itself: use the directory entry that is this file.
+  for entry in "$dir"/* "$dir"/.[!.]*; do
+    if [ "$entry" -ef "$dir/$base" ]; then base=$(basename "$entry"); break; fi
+  done
   p="$dir/$base"
-  local root
-  root=$(cd "$VAULT" && pwd -P)
   case "$p" in
     "$root"/*) ;;
     *) echo "denied: outside the vault" >&2; return 2 ;;
   esac
+  shopt -s nocasematch  # callers use $(guard_path ...), so this stays local
   for pattern in $DENY; do
-    case "$p" in
-      *"$pattern"*) echo "denied: on the never-load list (${p#$root/})" >&2; return 2 ;;
+    case "/${p#"$root"/}" in
+      *"$pattern"*) echo "denied: on the never-load list (${p#"$root"/})" >&2; return 2 ;;
     esac
   done
   printf '%s' "$p"
@@ -62,11 +78,14 @@ deny_globs() {
   for pattern in $DENY; do
     pattern="${pattern#/}"; pattern="${pattern%/}"
     case "$pattern" in
-      .*) printf -- "--glob\n!*%s*\n" "$pattern" ;;
-      *)  printf -- "--glob\n!%s/**\n" "$pattern" ;;
+      .*) printf -- "--iglob\n!*%s*\n" "$pattern" ;;
+      *)  printf -- "--iglob\n!**/%s/**\n" "$pattern" ;;
     esac
   done
 }
+
+# Entries are one line each: a line break in the text must not forge a second one.
+one_line() { printf '%s' "$1" | tr '\n\r' '  '; }
 
 SECRET_RE='sk-ant-api|sk-or-v1-[A-Za-z0-9_-]{40}|gsk_[A-Za-z0-9_-]{40}|hf_[A-Za-z0-9]{25}|ghp_[A-Za-z0-9]{30}|BEGIN [A-Z ]*PRIVATE KEY'
 
@@ -119,17 +138,19 @@ case "$cmd" in
     ;;
 
   log)
-    msg="${1:?text missing}"
+    msg=$(one_line "${1:?text missing}")
     mkdir -p "$SYS"
     printf -- '- %s · %s\n' "$(date +%Y-%m-%d\ %H:%M)" "$msg" >> "$SYS/decisions.md"
     echo "appended to ${SYS#$VAULT/}/decisions.md"
     ;;
 
   todo)
-    msg="${1:?text missing}"
+    msg=$(one_line "${1:?text missing}")
     [ -f "$TODO_FILE" ] || printf '# To-dos\n\n## Open\n' > "$TODO_FILE"
     tmp=$(mktemp)
-    awk -v t="- [ ] $msg" '
+    # ENVIRON, not -v: awk -v would turn a literal \n into a line break.
+    ENTRY="- [ ] $msg" awk '
+      BEGIN { t = ENVIRON["ENTRY"] }
       { print }
       /^## Open$/ && !done { print t; done=1 }
       END { if (!done) print t }

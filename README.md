@@ -2,7 +2,7 @@
 
 Shared long-term memory for AI agents, stored in a plain Markdown vault.
 
-I run several agents at once: Claude Code builds, an orchestrator agent plans and delegates, and desktop clients answer questions. Each of them used to start from zero. This MCP server gives all of them the same memory: what the current state is, what was decided and why, and what is still open. The memory lives in a folder of Markdown notes that I can also read and edit in Obsidian.
+I use several AI clients side by side: Claude Code writes code, desktop and editor clients answer questions, and an orchestrator agent is being connected. Each of them used to start from zero. This MCP server gives them the same memory: what the current state is, what was decided and why, and what is still open. The memory lives in a folder of Markdown notes that I can also read and edit in Obsidian.
 
 ```
 Claude Code ─┐
@@ -16,7 +16,7 @@ Scripts (HTTP) ─┘   one rule source        ├─ inbox/todos.md       open 
 
 - **No dependencies.** Python standard library plus bash and ripgrep. No vector DB, no embeddings, no API key. The server idles at about 18 MB RSS (measured on macOS), so several clients can run side by side on an 8 GB laptop.
 - **Token budgets instead of "load everything".** Search returns at most N lines with file and line number, and reads are capped at 400 lines. Agents search first and then read only what they need.
-- **One rule source.** The path guard that decides what an agent may see lives only in `brain`. The MCP server calls `brain`, so the CLI and MCP can never drift apart. It rejects path traversal, the archive, attachments, `.env` files and keys.
+- **One rule source.** The path guard that decides what an agent may see lives only in `brain`. The MCP server calls `brain`, so the CLI and MCP can never drift apart. It rejects path traversal, the archive, attachments, `.env` files and keys. It checks the real file on disk, so a different spelling (`.ENV`) or a symlink does not get around it.
 - **Humans stay in control.** Decisions are append-only. `brain save` refuses to commit when something that looks like an API key is staged.
 
 ## Tools
@@ -53,10 +53,10 @@ Folder names are configurable with `BRAIN_SYSTEM_DIR`, `BRAIN_TODO_FILE`, `BRAIN
 python3 -m unittest discover tests
 ```
 
-The tests talk to the server over stdio exactly like an MCP client does. They cover the handshake, search, reads, the path guard (traversal, archive, `.env`) and the write tools, all on a throwaway copy of `example-vault/`.
+The tests talk to the server over stdio exactly like an MCP client does. They cover the handshake, malformed messages, search, reads, the path guard (traversal, archive, `.env`, upper/lower case, symlinks) and the write tools, all on a throwaway copy of `example-vault/`.
 
 ## Background
 
-This is the generic version of the memory layer of my personal "agentic OS", which I have been building and using daily since 2026. My real vault stays private, and this repo ships with a small example vault instead.
+This is the generic version of the memory layer of my personal "agentic OS", which is still work in progress. I built it with Claude Code. My real vault stays private, and this repo ships with a small example vault instead.
 
 MIT License

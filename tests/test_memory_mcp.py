@@ -88,6 +88,82 @@ class MemoryMcpTest(unittest.TestCase):
                 self.assertTrue(err)
                 self.assertIn("denied", text)
 
+    def test_guard_ignores_case(self):
+        # On case-insensitive file systems (macOS default) these open the denied
+        # files; elsewhere they do not exist. Neither may return content.
+        for path in ("ARCHIVE/old-idea.md", ".ENV", "Archive/OLD-IDEA.md"):
+            with self.subTest(path=path):
+                err, text = self.call("memory_read", path=path)
+                self.assertTrue(err)
+                self.assertNotIn("not-a-real-key", text)
+                self.assertNotIn("archived", text)
+
+    def test_guard_ignores_unicode_case_folding(self):
+        # APFS also treats U+017F (long s) as "s": ".ob\u017fidian" is ".obsidian".
+        os.mkdir(os.path.join(self.vault, ".obsidian"))
+        with open(os.path.join(self.vault, ".obsidian/app.md"), "w") as f:
+            f.write("private")
+        err, text = self.call("memory_read", path=".ob\u017fidian/app.md")
+        self.assertTrue(err)
+        self.assertNotIn("private", text)
+
+    def test_guard_denies_mixed_case_folder_names(self):
+        # The folder itself may be called "Archive"; the rule still applies.
+        os.rename(os.path.join(self.vault, "archive"), os.path.join(self.vault, "Archive-tmp"))
+        os.rename(os.path.join(self.vault, "Archive-tmp"), os.path.join(self.vault, "Archive"))
+        self.assertTrue(self.call("memory_read", path="Archive/old-idea.md")[0])
+        self.assertNotIn("old-idea", self.call("memory_search", query="archived")[1])
+
+    def test_search_skips_nested_denied_folders(self):
+        os.makedirs(os.path.join(self.vault, "projects/archive"))
+        with open(os.path.join(self.vault, "projects/archive/x.md"), "w") as f:
+            f.write("nestedsecret")
+        self.assertNotIn("x.md", self.call("memory_search", query="nestedsecret")[1])
+
+    def test_guard_resolves_symlinks(self):
+        outside = os.path.join(self.tmp, "outside.md")
+        with open(outside, "w") as f:
+            f.write("private")
+        links = {"abs.md": outside, "rel.md": "../../outside.md", "chain.md": "abs.md",
+                 "env.md": "../.env", "loop.md": "loop.md"}
+        for name, target in links.items():
+            os.symlink(target, os.path.join(self.vault, "projects", name))
+        os.symlink(self.tmp, os.path.join(self.vault, "projects/dir"))
+        for path in [f"projects/{n}" for n in links] + ["projects/dir/outside.md"]:
+            with self.subTest(path=path):
+                err, text = self.call("memory_read", path=path)
+                self.assertTrue(err)
+                self.assertNotIn("private", text)
+                self.assertNotIn("not-a-real-key", text)
+
+    def test_symlink_inside_vault_still_works(self):
+        os.symlink("demo-app.md", os.path.join(self.vault, "projects/alias.md"))
+        err, text = self.call("memory_read", path="projects/alias.md")
+        self.assertFalse(err)
+        self.assertIn("habit tracker", text)
+
+    def test_entries_stay_on_one_line(self):
+        # Real newlines and the two characters backslash-n must not forge entries.
+        for text in ("real\n- forged", "real\r- forged", "real\\n- forged"):
+            with self.subTest(text=text):
+                self.assertFalse(self.call("memory_decision", text=text)[0])
+                self.assertFalse(self.call("memory_todo", text=text)[0])
+        for path in ("system/decisions.md", "inbox/todos.md"):
+            with open(os.path.join(self.vault, path), newline="") as f:
+                for line in f.read().replace("\r", "\n").split("\n"):
+                    self.assertFalse(line.startswith("- forged"), path)
+
+    def test_malformed_messages_do_not_stop_the_server(self):
+        bad = [[], 1, "x", None,
+               {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": []},
+               {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": ["x"]}},
+               {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": {"query": 5}}}]
+        out = self.rpc(*bad, {"jsonrpc": "2.0", "id": 9, "method": "ping"})
+        self.assertEqual(out[9]["result"], {})
+        self.assertEqual(out[None]["error"]["code"], -32600)
+
     def test_decision_and_todo_are_appended(self):
         self.assertFalse(self.call("memory_decision", text="Ship on Fridays.")[0])
         self.assertFalse(self.call("memory_todo", text="Call first user")[0])

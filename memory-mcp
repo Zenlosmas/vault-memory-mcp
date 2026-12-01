@@ -212,10 +212,18 @@ def call_tool(name: str, args: dict) -> tuple[bool, str]:
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
+def rpc_error(msg_id, code: int, text: str) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": text}}
+
+
 def handle_request(message: dict) -> dict | None:
+    if not isinstance(message, dict):
+        return rpc_error(None, -32600, "request must be a JSON object")
     method = message.get("method")
     msg_id = message.get("id")
     params = message.get("params") or {}
+    if not isinstance(params, dict):
+        return None if msg_id is None else rpc_error(msg_id, -32602, "params must be an object")
     is_notification = msg_id is None  # notifications get no response
 
     if method == "initialize":
