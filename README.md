@@ -76,6 +76,8 @@ claude mcp add memory -e BRAIN_VAULT=/path/to/your/vault -- python3 /path/to/vau
 
 Any other MCP client uses the same command. For scripts and workflow tools, run `python3 memory-mcp --http` and `POST /tool/memory_search` with `{"query": "..."}`. It listens on 127.0.0.1 only.
 
+For assistants in the cloud or on the phone that cannot start a local process, see [remote/](remote/README.md).
+
 Folder names are configurable with `BRAIN_SYSTEM_DIR`, `BRAIN_TODO_FILE`, `BRAIN_DAILY_DIR` and `BRAIN_DENY`.
 
 ## Tests
